@@ -185,9 +185,54 @@ class IdeaStore:
         ideas = self._load_index()
         if id1 not in ideas or id2 not in ideas:
             raise KeyError(f"Idea not found: {id1 if id1 not in ideas else id2}")
-        ideas[id1].related.append(id2)
-        ideas[id2].related.append(id1)
+        if id2 not in ideas[id1].related:
+            ideas[id1].related.append(id2)
+        if id1 not in ideas[id2].related:
+            ideas[id2].related.append(id1)
         self._save_index(ideas)
+
+    def export_markdown(self, category: str = None, out: Path = None) -> Path:
+        """Export ideas to a Markdown file, grouped by category, with tag cloud and stats."""
+        import os
+        ideas = self.list_all(category)
+        if out is None:
+            out = self.root / "export.md"
+        by_cat: dict[str, list] = {}
+        for i in ideas:
+            by_cat.setdefault(i.auto_category, []).append(i)
+        tag_count: dict[str, int] = {}
+        for i in ideas:
+            for t in i.tags:
+                tag_count[t.lower()] = tag_count.get(t.lower(), 0) + 1
+
+        lines: list[str] = []
+        lines.append("# idea-capture export")
+        lines.append("")
+        lines.append(f"Exported: {datetime.now(timezone.utc).isoformat()}")
+        lines.append(f"Total ideas: {len(ideas)}")
+        lines.append("")
+        if tag_count:
+            top_tags = sorted(tag_count.items(), key=lambda x: -x[1])[:20]
+            lines.append("## Tag cloud")
+            lines.append("")
+            lines.append(" ".join(f"`{t}` ({c})" for t, c in top_tags))
+            lines.append("")
+        if category:
+            cats = [category]
+        else:
+            cats = sorted(by_cat.keys())
+        for cat in cats:
+            items = by_cat.get(cat, [])
+            lines.append(f"## {cat} ({len(items)})")
+            lines.append("")
+            for i in items:
+                tag_str = f" ({', '.join(i.tags)})" if i.tags else ""
+                rel_str = f" → related: {', '.join(i.related)}" if i.related else ""
+                lines.append(f"- **{i.id}** {i.text}{tag_str}{rel_str}")
+                lines.append(f"  *{i.created_at}*")
+            lines.append("")
+        out.write_text("\n".join(lines))
+        return out
 
     def get_related(self, idea_id: str) -> list[Idea]:
         ideas = self._load_index()
@@ -282,6 +327,13 @@ def cmd_stats(args):
         print(f"  {cat}: {count}")
 
 
+def cmd_export(args):
+    store = get_store(args)
+    out = Path(args.output) if args.output else None
+    path = store.export_markdown(args.category, out)
+    print(f"✓ Exported to {path}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="idea-capture", description="Record, classify, and link ideas.")
     parser.add_argument("--root", help="Storage root (default: ~/.idea-capture)")
@@ -318,6 +370,11 @@ def main():
     # stats
     p_stats = sub.add_parser("stats", help="Show stats")
     p_stats.set_defaults(func=cmd_stats)
+
+    p_export = sub.add_parser("export", help="Export ideas to Markdown")
+    p_export.add_argument("category", nargs="?", help="Filter by category")
+    p_export.add_argument("-o", "--output", help="Output file (default: export.md in root)")
+    p_export.set_defaults(func=cmd_export)
 
     args = parser.parse_args()
     if not args.cmd:
