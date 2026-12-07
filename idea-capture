@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""idea-capture: Kiko's idea capture tool.
+
+Record, classify, search, and link ideas.
+No external dependencies (stdlib only).
+"""
+
+import argparse
+import json
+import re
+import sys
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Idea:
+    id: str
+    text: str
+    tags: list[str] = field(default_factory=list)
+    auto_category: str = "other"
+    created_at: str = ""
+    related: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "text": self.text,
+            "tags": self.tags,
+            "auto_category": self.auto_category,
+            "created_at": self.created_at,
+            "related": self.related,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Idea":
+        return cls(
+            id=d["id"],
+            text=d["text"],
+            tags=d.get("tags", []),
+            auto_category=d.get("auto_category", "other"),
+            created_at=d.get("created_at", ""),
+            related=d.get("related", []),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Auto-classification
+# ---------------------------------------------------------------------------
+
+CATEGORY_KEYWORDS: dict[str, list[str]] = {
+    "ai": [
+        "llm", "model", "prompt", "agent", "rag", "inference", "vllm",
+        "langchain", "transformer", "embedding", "fine-tune", "finetune",
+        "spec decode", "paged attention", "kv cache", "kvcache",
+        "attention", "token", "decoding", "prefill", "chunked",
+        "openai", "claude", "gpt", "mistral", "deepseek",
+    ],
+    "system": [
+        "rust", "go", "golang", "c", "python", "memory", "concurrency",
+        "io", "thread", "lock", "gc", "zero-copy", "simd", "mmap",
+        "arena", "heap", "stack", "virtual", "address", "kernel",
+        "syscall", "epoll", "io_uring", "async", "await",
+    ],
+    "dev": [
+        "cli", "tool", "automation", "workflow", "ci", "cd", "deploy",
+        "github", "git", "docker", "nix", "brew", "homebrew", "tmux",
+        "zsh", "bash", "shell", "terminal", "editor", "vim", "emacs",
+        "neovim", "vscode", "sublime", "ide",
+    ],
+    "blog": [
+        "article", "post", "write", "content", "publish", "index",
+        "pages", "static", "blog", "web", "html", "css", "javascript",
+        "typescript", "react", "vue", "svelte",
+    ],
+    "product": [
+        "feature", "idea", "design", "ux", "user", "requirement", "spec",
+        "mvp", "roadmap", "planning", "scope", "priority",
+    ],
+    "learn": [
+        "read", "study", "understand", "concept", "tutorial", "book",
+        "paper", "doc", "documentation", "course", "lecture",
+    ],
+}
+
+
+def auto_classify(text: str) -> str:
+    """Return the best-matching category for the given idea text."""
+    text_lower = text.lower()
+    best_cat = "other"
+    best_score = 0
+    for cat, keywords in CATEGORY_KEYWORDS.items():
+        score = sum(1 for kw in keywords if kw in text_lower)
+        if score > best_score:
+            best_cat = cat
+            best_score = score
+    return best_cat
+
+
+# ---------------------------------------------------------------------------
+# Storage
+# ---------------------------------------------------------------------------
+
+class IdeaStore:
+    def __init__(self, root: Path):
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.jsonl_path = root / "ideas.jsonl"
+        self.index_path = root / "ideas.json"
+
+    def _load_index(self) -> dict[str, Idea]:
+        """Load full index from ideas.json, falling back to jsonl scan."""
+        if self.index_path.exists():
+            raw = json.loads(self.index_path.read_text())
+            return {iid: Idea.from_dict(d) for iid, d in raw.items()}
+        # Fallback: rebuild from jsonl
+        ideas = {}
+        if self.jsonl_path.exists():
+            for line in self.jsonl_path.read_text().splitlines():
+                if line.strip():
+                    d = json.loads(line)
+                    ideas[d["id"]] = Idea.from_dict(d)
+        return ideas
+
+    def _save_index(self, ideas: dict[str, Idea]) -> None:
+        raw = {iid: i.to_dict() for iid, i in ideas.items()}
+        self.index_path.write_text(json.dumps(raw, indent=2, ensure_ascii=False))
+
+    def add(self, text: str, tags: list[str] = None) -> Idea:
+        text = text.strip()
+        if not text:
+            raise ValueError("Empty idea text")
+        now = datetime.now(timezone.utc).isoformat()
+        idea_id = f"{int(time.time())}-{uuid.uuid4().hex[:6]}"
+        idea = Idea(
+            id=idea_id,
+            text=text,
+            tags=tags or [],
+            auto_category=auto_classify(text),
+            created_at=now,
+        )
+        # Append to jsonl
+        with open(self.jsonl_path, "a") as f:
+            f.write(json.dumps(idea.to_dict(), ensure_ascii=False) + "\n")
+        # Update index
+        ideas = self._load_index()
+        ideas[idea.id] = idea
+        self._save_index(ideas)
+        return idea
+
+    def get(self, idea_id: str) -> Optional[Idea]:
+        ideas = self._load_index()
+        return ideas.get(idea_id)
+
+    def list_all(self, category: str = None) -> list[Idea]:
+        ideas = self._load_index()
+        items = list(ideas.values())
+        if category:
+            items = [i for i in items if i.auto_category == category]
+        items.sort(key=lambda x: x.created_at, reverse=True)
+        return items
+
+    def search(self, query: str, tag: str = None) -> list[Idea]:
+        ideas = self._load_index()
+        results = []
+        for idea in ideas.values():
+            if tag:
+                if tag.lower() not in [t.lower() for t in idea.tags]:
+                    continue
+            if query.lower() in idea.text.lower() or (
+                tag and tag.lower() in idea.text.lower()
+            ):
+                results.append(idea)
+        results.sort(key=lambda x: x.created_at, reverse=True)
+        return results
+
+    def link(self, id1: str, id2: str) -> None:
+        ideas = self._load_index()
+        if id1 not in ideas or id2 not in ideas:
+            raise KeyError(f"Idea not found: {id1 if id1 not in ideas else id2}")
+        ideas[id1].related.append(id2)
+        ideas[id2].related.append(id1)
+        self._save_index(ideas)
+
+    def get_related(self, idea_id: str) -> list[Idea]:
+        ideas = self._load_index()
+        idea = ideas.get(idea_id)
+        if not idea:
+            return []
+        return [ideas[rid] for rid in idea.related if rid in ideas]
+
+    def stats(self) -> dict:
+        ideas = self._load_index()
+        by_cat: dict[str, int] = {}
+        for i in ideas.values():
+            by_cat[i.auto_category] = by_cat.get(i.auto_category, 0) + 1
+        return {"total": len(ideas), "by_category": by_cat}
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+DEFAULT_ROOT = Path.home() / ".idea-capture"
+
+
+def get_store(args) -> IdeaStore:
+    root = Path(args.root) if args.root else DEFAULT_ROOT
+    return IdeaStore(root)
+
+
+def cmd_add(args):
+    store = get_store(args)
+    tags = [t.strip() for t in args.tags.split(",")] if args.tags else []
+    idea = store.add(args.text, tags)
+    print(f"✓ Added {idea.id} [{idea.auto_category}]: {idea.text[:60]}")
+
+
+def cmd_list(args):
+    store = get_store(args)
+    ideas = store.list_all(args.category)
+    if not ideas:
+        print("No ideas found.")
+        return
+    for idea in ideas:
+        tag_str = f" ({', '.join(idea.tags)})" if idea.tags else ""
+        rel_str = f" → {len(idea.related)} related" if idea.related else ""
+        print(f"  {idea.id}  [{idea.auto_category}]  {idea.text[:50]}{tag_str}{rel_str}")
+    print(f"\n{len(ideas)} ideas total.")
+
+
+def cmd_search(args):
+    store = get_store(args)
+    results = store.search(args.query, args.tag)
+    if not results:
+        print("No matches.")
+        return
+    for idea in results:
+        print(f"  {idea.id}  [{idea.auto_category}]  {idea.text}")
+    print(f"\n{len(results)} matches.")
+
+
+def cmd_link(args):
+    store = get_store(args)
+    try:
+        store.link(args.id1, args.id2)
+        print(f"✓ Linked {args.id1} ↔ {args.id2}")
+    except KeyError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_show(args):
+    store = get_store(args)
+    idea = store.get(args.id)
+    if not idea:
+        print(f"Idea not found: {args.id}", file=sys.stderr)
+        sys.exit(1)
+    print(f"{idea.id}  [{idea.auto_category}]  created {idea.created_at}")
+    if idea.tags:
+        print(f"  tags: {', '.join(idea.tags)}")
+    print(f"  {idea.text}")
+    related = store.get_related(idea.id)
+    if related:
+        print("  related:")
+        for r in related:
+            print(f"    {r.id}  [{r.auto_category}]  {r.text[:50]}")
+
+
+def cmd_stats(args):
+    store = get_store(args)
+    s = store.stats()
+    print(f"Total: {s['total']} ideas")
+    for cat, count in sorted(s["by_category"].items()):
+        print(f"  {cat}: {count}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="idea-capture", description="Record, classify, and link ideas.")
+    parser.add_argument("--root", help="Storage root (default: ~/.idea-capture)")
+    sub = parser.add_subparsers(dest="cmd")
+
+    # add
+    p_add = sub.add_parser("add", help="Add an idea")
+    p_add.add_argument("text", help="Idea content")
+    p_add.add_argument("-t", "--tags", help="Comma-separated manual tags")
+    p_add.set_defaults(func=cmd_add)
+
+    # list
+    p_list = sub.add_parser("list", help="List ideas")
+    p_list.add_argument("category", nargs="?", help="Filter by auto category")
+    p_list.set_defaults(func=cmd_list)
+
+    # search
+    p_search = sub.add_parser("search", help="Search ideas")
+    p_search.add_argument("query", help="Keyword to search")
+    p_search.add_argument("-t", "--tag", help="Filter by tag")
+    p_search.set_defaults(func=cmd_search)
+
+    # link
+    p_link = sub.add_parser("link", help="Link two ideas")
+    p_link.add_argument("id1")
+    p_link.add_argument("id2")
+    p_link.set_defaults(func=cmd_link)
+
+    # show
+    p_show = sub.add_parser("show", help="Show idea + related")
+    p_show.add_argument("id")
+    p_show.set_defaults(func=cmd_show)
+
+    # stats
+    p_stats = sub.add_parser("stats", help="Show stats")
+    p_stats.set_defaults(func=cmd_stats)
+
+    args = parser.parse_args()
+    if not args.cmd:
+        parser.print_help()
+        sys.exit(1)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
